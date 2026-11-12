@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MUSIC_DIR="${1:-$HOME/music}"
+if [[ ! -d "$MUSIC_DIR" ]]; then
+    printf 'Error: directory not found: %s\n' "$MUSIC_DIR" >&2
+    exit 1
+fi
+
+M3U8GEN="${M3U8GEN:-m3u8gen}"
+if ! command -v "$M3U8GEN" >/dev/null 2>&1; then
+    if [[ -x "$HOME/.local/bin/m3u8gen" ]]; then
+        M3U8GEN="$HOME/.local/bin/m3u8gen"
+    else
+        printf 'Error: m3u8gen not found\n' >&2
+        exit 1
+    fi
+fi
+
+readarray -d '' all_dirs < <(find "$MUSIC_DIR" -mindepth 1 -maxdepth 1 -type d -print0)
+valid_dirs=()
+for d in "${all_dirs[@]}"; do
+    if find "$d" -maxdepth 1 -type f \( -iname "*.mp3" -o -iname "*.m4a" -o -iname "*.flac" -o -iname "*.opus" -o -iname "*.ogg" -o -iname "*.wav" -o -iname "*.aac" \) -print -quit | grep -q .; then
+        valid_dirs+=("$d")
+    fi
+done
+
+if [[ ${#valid_dirs[@]} -eq 0 ]]; then
+    printf 'No folders with audio files found in %s\n' "$MUSIC_DIR" >&2
+    exit 1
+fi
+
+readarray -d '' folders < <(printf '%s\0' "${valid_dirs[@]}" | shuf -z)
+total="${#folders[@]}"
+
+tmpdir=$(mktemp -d)
+mkdir -p "$tmpdir/names" "$tmpdir/slots"
+mpv_pid=""
+
+cleanup() {
+    kill "$mpv_pid" 2>/dev/null || true
+    rm -rf "$tmpdir"
+}
+trap cleanup EXIT TERM
+
+handle_int() {
+    kill "$mpv_pid" 2>/dev/null || true
+    printf '\nQuit without saving? [y/N]: '
+    local ans
+    read -r -n1 ans </dev/tty || true
+    printf '\n'
+    if [[ "$ans" =~ ^[yY]$ ]]; then
+        exit 0
+    fi
+}
+trap handle_int INT
+
+current_idx=0
+history=()
+status_msg=""
+
+while [[ "$current_idx" -lt "$total" ]]; do
+    folder="${folders[current_idx]}"
+    folder_name="$(basename "$folder")"
+    track_count=$(find "$folder" -maxdepth 1 -type f \( -iname "*.mp3" -o -iname "*.m4a" -o -iname "*.flac" -o -iname "*.opus" -o -iname "*.ogg" -o -iname "*.wav" -o -iname "*.aac" \) | wc -l)
+
+    printf '\033[H\033[2J'
+    printf '%s\n' '================================================================================'
+    printf 'Folder [%d/%d]: %s (%d tracks)\n' "$((current_idx + 1))" "$total" "$folder_name" "$track_count"
+    printf '%s\n' '--------------------------------------------------------------------------------'
+    printf 'Playlists:\n'
+    has_playlists=0
+    for i in {0..9}; do
+        if [[ -f "$tmpdir/names/$i" ]]; then
+            pname=$(cat "$tmpdir/names/$i")
+            fcount=0
+            if [[ -f "$tmpdir/slots/${i}.txt" ]]; then
+                fcount=$(wc -l < "$tmpdir/slots/${i}.txt")
+            fi
+            printf '  [%s] %s (%d folders)\n' "$i" "$pname" "$fcount"
+            has_playlists=1
+        fi
+    done
+    if [[ "$has_playlists" -eq 0 ]]; then
+        printf '  (none)\n'
+    fi
+    printf '%s\n' '--------------------------------------------------------------------------------'
+    printf 'Controls: [0-9] Assign  [W] Files  [E] Preview (5s)  [Q] Skip  [Backspace] Undo  [R] Save & Exit\n'
+    if [[ -n "$status_msg" ]]; then
+        printf '%s\n' '--------------------------------------------------------------------------------'
+        printf '%s\n' "$status_msg"
+        status_msg=""
+    fi
+    printf '%s\n' '================================================================================'
+    printf '> '
+
+    key=""
+    IFS= read -rsn1 key || true
+
+    if [[ "$key" == $'\e' ]]; then
+        read -rsn2 -t 0.01 _ || true
+        continue
+    fi
+
+    if [[ "$key" == $'\x7f' || "$key" == $'\x08' || "$key" == $'\b' ]]; then
+        kill "$mpv_pid" 2>/dev/null || true
+        if [[ ${#history[@]} -eq 0 ]]; then
+            status_msg="Nothing to undo"
+        else
+            last="${history[-1]}"
+            unset 'history[-1]'
+            action="${last%%:*}"
+            rest="${last#*:}"
+            slot="${rest%%:*}"
+            idx="${rest#*:}"
+
+            if [[ "$action" == "ASSIGN_NEW" ]]; then
+                sed -i '$d' "$tmpdir/slots/${slot}.txt"
+                rm -f "$tmpdir/names/${slot}"
+                status_msg="Undid creation of playlist [$slot]"
+            elif [[ "$action" == "ASSIGN" ]]; then
+                sed -i '$d' "$tmpdir/slots/${slot}.txt"
+                status_msg="Removed folder from playlist [$slot]"
+            elif [[ "$action" == "SKIP" ]]; then
+                status_msg="Undid skip"
+            fi
+            current_idx="$idx"
+        fi
+        continue
+    fi
+
+    case "$key" in
+        [0-9])
+            kill "$mpv_pid" 2>/dev/null || true
+            slot="$key"
+            is_new=0
+            if [[ ! -f "$tmpdir/names/$slot" ]]; then
+                printf '\nEnter name for playlist [%s]: ' "$slot"
+                name=""
+                read -r name
+                name=$(echo "$name" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+                if [[ -z "$name" ]]; then
+                    status_msg="Cancelled naming for playlist [$slot]"
+                    continue
+                fi
+                printf '%s' "$name" > "$tmpdir/names/$slot"
+                touch "$tmpdir/slots/${slot}.txt"
+                is_new=1
+            fi
+            printf '%s\n' "$folder" >> "$tmpdir/slots/${slot}.txt"
+            name=$(cat "$tmpdir/names/$slot")
+            if [[ "$is_new" -eq 1 ]]; then
+                history+=("ASSIGN_NEW:${slot}:${current_idx}")
+                status_msg="Created playlist [$slot] '$name' and added '$folder_name'"
+            else
+                history+=("ASSIGN:${slot}:${current_idx}")
+                status_msg="Added '$folder_name' to playlist [$slot] '$name'"
+            fi
+            current_idx=$((current_idx + 1))
+            ;;
+        [wW])
+            kill "$mpv_pid" 2>/dev/null || true
+            printf '\nFiles in %s:\n' "$folder_name"
+            find "$folder" -maxdepth 1 -type f \( -iname "*.mp3" -o -iname "*.m4a" -o -iname "*.flac" -o -iname "*.opus" -o -iname "*.ogg" -o -iname "*.wav" -o -iname "*.aac" \) -exec basename {} \; | sort
+            printf '\nPress any key to return...'
+            read -rsn1 _
+            ;;
+        [eE])
+            kill "$mpv_pid" 2>/dev/null || true
+            wait "$mpv_pid" 2>/dev/null || true
+            track=$(find "$folder" -maxdepth 1 -type f \( -iname "*.mp3" -o -iname "*.m4a" -o -iname "*.flac" -o -iname "*.opus" -o -iname "*.ogg" -o -iname "*.wav" -o -iname "*.aac" \) | shuf -n1)
+            if [[ -n "$track" ]]; then
+                status_msg="Playing preview (5s): $(basename "$track")"
+                mpv --no-config --video=no --idle=no --terminal=no --really-quiet --length=5 "$track" >/dev/null 2>&1 &
+                mpv_pid=$!
+            else
+                status_msg="No audio track found to preview"
+            fi
+            ;;
+        [qQ])
+            kill "$mpv_pid" 2>/dev/null || true
+            history+=("SKIP::${current_idx}")
+            status_msg="Skipped '$folder_name'"
+            current_idx=$((current_idx + 1))
+            ;;
+        [rR])
+            kill "$mpv_pid" 2>/dev/null || true
+            break
+            ;;
+        *)
+            if [[ -n "$key" ]]; then
+                status_msg="Unknown key: $key"
+            fi
+            ;;
+    esac
+done
+
+kill "$mpv_pid" 2>/dev/null || true
+printf '\033[H\033[2J'
+printf 'Writing playlists...\n'
+
+saved=0
+for slot in {0..9}; do
+    if [[ -f "$tmpdir/names/$slot" && -s "$tmpdir/slots/${slot}.txt" ]]; then
+        name=$(cat "$tmpdir/names/$slot")
+        target="$MUSIC_DIR/${name}.m3u8"
+        tmp_out="$tmpdir/${slot}.m3u8.tmp"
+        {
+            if [[ -f "$target" ]]; then
+                awk '!/^#/ && NF { print }' "$target"
+            fi
+            while IFS= read -r fld; do
+                [[ -d "$fld" ]] || continue
+                find "$fld" -maxdepth 1 -type f \( -iname "*.mp3" -o -iname "*.m4a" -o -iname "*.flac" -o -iname "*.opus" -o -iname "*.ogg" -o -iname "*.wav" -o -iname "*.aac" \) | sort
+            done < "$tmpdir/slots/${slot}.txt"
+        } | awk '!seen[$0]++' | "$M3U8GEN" > "$tmp_out"
+        mv "$tmp_out" "$target"
+        fcount=$(wc -l < "$tmpdir/slots/${slot}.txt")
+        tcount=$(awk '!/^#/ && NF' "$target" | wc -l)
+        printf 'Generated: %s (%d folders, %d tracks)\n' "$target" "$fcount" "$tcount"
+        saved=$((saved + 1))
+    fi
+done
+
+if [[ "$saved" -eq 0 ]]; then
+    printf 'No playlists were generated.\n'
+else
+    printf 'Done. Generated %d playlist(s).\n' "$saved"
+fi
