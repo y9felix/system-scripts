@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+scale="${1:-2}"
+dir="${HOME}/pictures/screenshots"
+mkdir -p "${dir}"
+file="${dir}/screenshot-$(date +%m.%d-%s).png"
+temp=$(mktemp /tmp/screenshot.XXXXXX.png)
+trap 'rm -f "${temp}"' EXIT
+
+geom=$(slurp 2>/dev/null) || exit 0
+[ -n "${geom}" ] || exit 0
+
+grim -g "${geom}" "${temp}"
+waifu2x-ncnn-vulkan -i "${temp}" -o "${file}" -s "${scale}" >/dev/null 2>&1
+wl-copy -t image/png < "${file}"
