@@ -4,48 +4,29 @@ set -euo pipefail
 sock="${MPV_SOCKET:-/tmp/mpv.sock}"
 [ -S "${sock}" ] || { echo "mpv is not running" >&2; exit 1; }
 
-out=$(python3 - "${sock}" <<'EOF'
+path=$(python3 - "${sock}" <<'EOF'
 import json, socket, sys
 
-def query(sock, props):
-    s = socket.socket(socket.AF_UNIX)
-    try:
-        s.connect(sock)
-    except (ConnectionRefusedError, FileNotFoundError):
-        print("mpv is not running", file=sys.stderr)
-        sys.exit(1)
-    for i, prop in enumerate(props, 1):
-        s.sendall((json.dumps({"command": ["get_property", prop], "request_id": i}) + "\n").encode())
-    buf = b""
-    while buf.count(b"\n") < len(props):
-        chunk = s.recv(65536)
-        if not chunk:
-            break
-        buf += chunk
-    data = {}
-    for line in buf.decode().splitlines():
-        msg = json.loads(line)
-        data[props[msg["request_id"] - 1]] = msg.get("data")
-    return data
-
-def clock(t):
-    t = int(t or 0)
-    return f"{t // 60}:{t % 60:02d}"
-
-props = ("media-title", "artist", "path", "time-pos", "duration", "pause", "playlist-pos", "playlist-count")
-d = query(sys.argv[1], props)
-
-title = d["media-title"] or "unknown"
-artist = d["artist"]
-line1 = f"{title} — {artist}" if artist and artist not in title else title
-state = "paused" if d["pause"] else "playing"
-pos, count = d["playlist-pos"], d["playlist-count"]
-progress = f"{pos + 1}/{count}" if pos is not None and pos >= 0 and count else ""
-print(line1)
-print(d["path"] or "")
-print(" · ".join(x for x in (f"{clock(d['time-pos'])} / {clock(d['duration'])}", state, progress) if x))
+s = socket.socket(socket.AF_UNIX)
+try:
+    s.connect(sys.argv[1])
+except (ConnectionRefusedError, FileNotFoundError):
+    print("mpv is not running", file=sys.stderr)
+    sys.exit(1)
+s.sendall(b'{"command":["get_property","path"],"request_id":1}\n')
+buf = b""
+while b"\n" not in buf:
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    buf += chunk
+msg = json.loads(buf.decode().splitlines()[0])
+if msg.get("error") != "success":
+    print("nothing is playing", file=sys.stderr)
+    sys.exit(1)
+print(msg["data"])
 EOF
 )
 
-printf '%s\n' "${out}"
-printf '%s\n' "${out}" | wl-copy
+printf '%s\n' "${path}"
+printf '%s\n' "${path}" | wl-copy
