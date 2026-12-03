@@ -12,6 +12,9 @@ An automated C99 mechanical style and layout linter enforcing strict suckless/K&
 - Proper placement of braces, control statements, pointer asterisks, and operators
 - Enforces minimal scope and clean modern C conventions
 
+### `mpv-now`
+Prints what mpv is currently playing — title, artist, path, progress, pause state and playlist position — and copies it to the Wayland clipboard.
+
 ### `playlist-sort`
 An interactive folder-based music playlist generator:
 - Scans music collections and folders
@@ -27,6 +30,7 @@ A robust batch audio downloader queue for `yt-dlp`:
 ## Requirements
 
 - `bash`
+- `python3` and `wl-copy` (for `mpv-now`)
 - `gawk` (for `cstyle`)
 - `yt-dlp` (for `ytloop.sh`)
 - `m3u8gen` (optional, for `playlist-sort`)
