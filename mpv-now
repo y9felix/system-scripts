@@ -29,4 +29,5 @@ EOF
 )
 
 printf '%s\n' "${path}"
-printf '%s\n' "${path}" | wl-copy
+python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve().as_uri())' "${path}" \
+    | wl-copy --type text/uri-list
