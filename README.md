@@ -13,7 +13,7 @@ An automated C99 mechanical style and layout linter enforcing strict suckless/K&
 - Enforces minimal scope and clean modern C conventions
 
 ### `mpv-now`
-Prints what mpv is currently playing — title, artist, path, progress, pause state and playlist position — and copies it to the Wayland clipboard.
+Prints the path of the track mpv is currently playing and copies the file itself to the Wayland clipboard (`text/uri-list`), so it can be pasted into file managers and chat clients.
 
 ### `playlist-sort`
 An interactive folder-based music playlist generator:
