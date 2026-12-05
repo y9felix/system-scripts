@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 
 DIR="$HOME/.local/share/ytloop"
+OUT="$HOME/music"
 LINKS="$DIR/links.txt"
 FINISHED="$DIR/finished.txt"
 FAILED="$DIR/failed.txt"
 STATE="$DIR/.state"
 FIFO=$(mktemp -u)
 
-mkdir -p "$DIR"
+mkdir -p "$DIR" "$OUT"
 mkfifo "$FIFO"
 
 pid=""
@@ -39,7 +40,7 @@ while grep -q '[^[:space:]]' "$LINKS" 2>/dev/null; do
             -x --audio-format mp3 --audio-quality 0 \
             --embed-metadata --embed-thumbnail \
             --playlist-start "$item" \
-            -o "$DIR/%(uploader)s/%(title)s.%(ext)s" \
+            -o "$OUT/%(uploader)s/%(title)s.%(ext)s" \
             "$url" >"$FIFO" 2>&1 &
         pid=$!
 
