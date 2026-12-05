@@ -6,6 +6,7 @@ LINKS="$DIR/links.txt"
 FINISHED="$DIR/finished.txt"
 FAILED="$DIR/failed.txt"
 STATE="$DIR/.state"
+ARCHIVE="$DIR/archive.txt"
 FIFO=$(mktemp -u)
 
 mkdir -p "$DIR" "$OUT"
@@ -36,7 +37,9 @@ while grep -q '[^[:space:]]' "$LINKS" 2>/dev/null; do
     while true; do
         rate_limited=0
         PYTHONUNBUFFERED=1 yt-dlp --newline \
-            --abort-on-error \
+            --download-archive "$ARCHIVE" \
+            --sleep-requests 1 \
+            --extractor-retries 5 \
             -x --audio-format mp3 --audio-quality 0 \
             --embed-metadata --embed-thumbnail \
             --playlist-start "$item" \
