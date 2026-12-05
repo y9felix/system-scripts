@@ -1,446 +1,91 @@
 #!/usr/bin/env bash
-set -e
+set -u
+
+prog=${0##*/}
+script_dir=$(cd "$(dirname "$0")" && pwd)
+awk_script="$script_dir/cstyle.awk"
 
 usage() {
-	echo "usage: cstyle [-h] [file ... | dir ...]" >&2
-	exit 1
+	printf 'usage: %s [-eW] file ...\n' "$prog" >&2
+	exit 2
 }
 
-files=()
-has_args=0
+errs_only=0
+strict=0
 
-for arg in "$@"; do
-	case "$arg" in
-	-h|--help)
-		echo "usage: cstyle [-h] [file ... | dir ...]"
-		exit 0
+while getopts ":eW" opt; do
+	case "$opt" in
+	e)
+		errs_only=1
 		;;
-	-*)
-		usage
+	W)
+		strict=1
 		;;
 	*)
-		has_args=1
-		if [ -d "$arg" ]; then
-			while IFS= read -r f; do
-				[ -n "$f" ] && files+=("$f")
-			done < <(find "$arg" -name ".git" -prune -o -type f \( -name "*.c" -o -name "*.h" \) ! -name "*-protocol.c" ! -name "*-protocol.h" -print | sort)
-		elif [ -f "$arg" ]; then
-			case "$arg" in
-			*.c|*.h) files+=("$arg") ;;
-			*) echo "cstyle: warning: skipping non-C file '$arg'" >&2 ;;
-			esac
-		else
-			echo "cstyle: error: cannot access '$arg'" >&2
-			exit 1
-		fi
+		usage
 		;;
 	esac
 done
+shift $((OPTIND - 1))
 
-if [ "$has_args" -eq 0 ]; then
-	while IFS= read -r f; do
-		[ -n "$f" ] && files+=("$f")
-	done < <(find . -name ".git" -prune -o -type f \( -name "*.c" -o -name "*.h" \) ! -name "*-protocol.c" ! -name "*-protocol.h" -print | sort)
+if [ "$#" -eq 0 ]; then
+	usage
 fi
 
-if [ ${#files[@]} -eq 0 ]; then
-	echo "cstyle: no C source or header files found" >&2
-	exit 0
+if [ ! -r "$awk_script" ]; then
+	printf '%s: cannot read %s\n' "$prog" "$awk_script" >&2
+	exit 2
 fi
 
-awk '
-BEGIN {
-	errs = 0
-	files_count = 0
-	curr_file = ""
-}
-function err(rule, msg) {
-	printf "%s:%d: [%s] %s\n", FILENAME, FNR, rule, msg
-	errs++
-}
-function has_token(str, tok) {
-	return (str ~ ("(^|[^a-zA-Z0-9_])" tok "([^a-zA-Z0-9_]|$)"))
-}
-function ltabs(str,   m) {
-	match(str, /^\t*/)
-	return RLENGTH
-}
-FILENAME != curr_file {
-	curr_file = FILENAME
-	files_count++
-	is_c = (FILENAME ~ /\.c$/)
-	seen_main = 0
-	in_macro = 0
-	in_comment = 0
-	prev_blank = 0
-	prev_sys = ""
-	prev_local = ""
-	seen_sys = 0
-	seen_local = 0
-	header_done = 0
-	prev_line_control = 0
-	switch_sp = 0
-	brace_depth = 0
-	in_func = 0
-	seen_stmt = 0
-	in_arr = 0
-	split("", seen_inc)
-}
-{
-	raw = $0
+status=0
 
-	if (FNR == 1 && is_c) {
-		if (raw != "#define _GNU_SOURCE")
-			err("§2.2 gnu-source", ".c file must begin with #define _GNU_SOURCE on line 1")
-	}
+for file in "$@"; do
+	if [ ! -e "$file" ]; then
+		printf '%s: %s: no such file\n' "$prog" "$file" >&2
+		exit 2
+	fi
+	if [ -d "$file" ]; then
+		printf '%s: %s: is a directory\n' "$prog" "$file" >&2
+		exit 2
+	fi
+	if [ ! -r "$file" ]; then
+		printf '%s: %s: permission denied\n' "$prog" "$file" >&2
+		exit 2
+	fi
 
-	if (raw ~ /[ \t]+$/)
-		err("§5.4 trailing-whitespace", "trailing whitespace at end of line")
-	if (raw ~ /^[ \t]+$/)
-		err("§5.4 blank-line-whitespace", "blank line containing whitespace")
+	case "$file" in
+	*.c)
+		mode=c
+		;;
+	*.h)
+		mode=h
+		;;
+	*)
+		printf '%s: %s: unsupported file extension (expected .c or .h)\n' "$prog" "$file" >&2
+		exit 2
+		;;
+	esac
 
-	if (raw ~ /^$/) {
-		prev_blank = 1
-		next
-	}
+	missing_nl=0
+	if [ -s "$file" ]; then
+		last_byte=$(tail -c 1 "$file" | od -An -tx1 | tr -d ' \t\n')
+		if [ "$last_byte" != "0a" ]; then
+			missing_nl=1
+		fi
+	fi
 
-	if (raw ~ /^[ ]+\t/)
-		err("§5.2 indent-spaces-before-tab", "spaces before tab in indentation")
+	CSTYLE_FILE="$file" \
+	CSTYLE_MODE="$mode" \
+	CSTYLE_STRICT="$strict" \
+	CSTYLE_ERRS_ONLY="$errs_only" \
+	CSTYLE_MISSING_NL="$missing_nl" \
+	awk -f "$awk_script" < "$file"
+	rc=$?
+	if [ "$rc" -eq 2 ]; then
+		exit 2
+	elif [ "$rc" -ne 0 ]; then
+		status=1
+	fi
+done
 
-	if (!in_macro && raw ~ /^\t*[ ]{8,}/)
-		err("§5.2 indent-max-spaces", "8+ spaces used for indentation (use tabs)")
-
-	s = raw
-	gsub(/\\\\/, "", s)
-	gsub(/\\"/, "", s)
-	gsub(/"[^"]*"/, "\"\"", s)
-	gsub(/\\\047/, "", s)
-	gsub(/\047[^\047]*\047/, "\047\047", s)
-
-	if (s ~ /\/\//)
-		err("§14.1 comment-forbidden", "C++ single-line comment forbidden (//)")
-	if (s ~ /\/\*/) {
-		err("§14.1 comment-forbidden", "C block comment forbidden (/* */)")
-		if (s !~ /\*\//)
-			in_comment = 1
-	} else if (in_comment) {
-		err("§14.1 comment-forbidden", "line inside C block comment forbidden")
-		if (s ~ /\*\//)
-			in_comment = 0
-		next
-	}
-
-	if (!in_macro && s ~ /[^ \t\n].*\t/)
-		err("§5.1 tab-alignment", "tab after non-whitespace (tabs only for indentation)")
-
-	if (has_token(s, "__attribute__"))
-		err("§2.1 extension-attribute", "__attribute__ forbidden")
-	if (has_token(s, "typeof") || has_token(s, "__typeof__"))
-		err("§2.1 extension-typeof", "typeof forbidden")
-	if (s ~ /\(\{[ \t]*$/ || s ~ /\(\{[^}]*\}[ \t]*\)/)
-		err("§2.1 extension-stmt-expr", "statement expressions ({ ... }) forbidden")
-	if (has_token(s, "__asm__") || has_token(s, "asm"))
-		err("§2.1 extension-asm", "inline assembly forbidden")
-	if (has_token(s, "fallthrough") || has_token(s, "__fallthrough__"))
-		err("§2.1 extension-fallthrough", "fallthrough forbidden")
-	if (s ~ /(^|[^a-zA-Z0-9_])__builtin_[a-zA-Z0-9_]+/)
-		err("§2.1 extension-builtin", "__builtin_ call forbidden")
-	if (has_token(s, "__maybe_unused") || has_token(s, "__dead") || has_token(s, "__BEGIN_DECLS") || has_token(s, "__END_DECLS"))
-		err("§2.1 extension-macro", "compiler extension macro forbidden")
-	if (has_token(s, "u8") || has_token(s, "u16") || has_token(s, "u32") || has_token(s, "u64") || has_token(s, "s8") || has_token(s, "s16") || has_token(s, "s32") || has_token(s, "s64"))
-		err("§2.1 custom-int-alias", "custom integer alias forbidden (use uint8_t etc)")
-	if (has_token(s, "register"))
-		err("§2.4 register-specifier", "register storage class specifier forbidden")
-	if (has_token(s, "bool") || has_token(s, "_Bool") || has_token(s, "true") || has_token(s, "false"))
-		err("§11.5 bool-forbidden", "bool/_Bool/true/false forbidden (use standard integer types)")
-	if (s ~ /<stdbool\.h>/)
-		err("§11.5 bool-header", "<stdbool.h> forbidden")
-	if (s ~ /<sys\/queue\.h>/ || s ~ /<search\.h>/)
-		err("§5.2 queue-search-header", "<sys/queue.h> and <search.h> forbidden (write container in place)")
-	if (is_c && has_token(s, "inline"))
-		err("§12.3 inline-in-c", "inline in .c file forbidden")
-
-	if (is_c) {
-		if (s ~ /^#include[ \t]*</) {
-			if (header_done)
-				err("§3.1 layout-include-late", "#include appears after headers section")
-			shdr = s
-			sub(/^#include[ \t]*</, "", shdr)
-			sub(/>.*$/, "", shdr)
-			if (seen_inc["<" shdr ">"]++)
-				err("§4.3 header-duplicate-include", "duplicate #include <" shdr ">")
-			if (seen_local)
-				err("§4.2 headers-sys-before-local", "system header <" shdr "> appears after local headers")
-			if (seen_sys && shdr < prev_sys)
-				err("§4.1 headers-sys-alpha", "system header <" shdr "> out of alphabetical order (after <" prev_sys ">)")
-			seen_sys = 1
-			prev_sys = shdr
-		} else if (raw ~ /^#include[ \t]*"/) {
-			if (header_done)
-				err("§3.1 layout-include-late", "#include appears after headers section")
-			lhdr = raw
-			sub(/^#include[ \t]*"/, "", lhdr)
-			sub(/".*$/, "", lhdr)
-			if (seen_inc["\"" lhdr "\""]++)
-				err("§4.3 header-duplicate-include", "duplicate #include \"" lhdr "\"")
-			if (seen_sys && !seen_local && !prev_blank)
-				err("§4.2 headers-blank-sep", "missing blank line separating system and local headers")
-			if (seen_local && lhdr < prev_local)
-				err("§4.2 headers-local-alpha", "local header \"" lhdr "\" out of alphabetical order (after \"" prev_local "\")")
-			seen_local = 1
-			prev_local = lhdr
-		} else if (s !~ /^#define[ \t]+_GNU_SOURCE/) {
-			if (seen_sys || seen_local)
-				header_done = 1
-		}
-	} else {
-		if (s ~ /^#include/)
-			err("§4.3 header-no-include", "header must never #include another header")
-		if (s ~ /^#ifndef[ \t]+[a-zA-Z0-9_]+/ || s ~ /^#pragma[ \t]+once/)
-			err("§4.3 header-no-guard", "header must not contain include guards")
-		if (s ~ /^[ \t]*extern[ \t]+[a-zA-Z0-9_* ]+[ \t]+[a-zA-Z0-9_]+[ \t]*\(/)
-			err("§4.5 header-no-extern", "extern on function declaration in header forbidden")
-		if (s ~ /^[a-zA-Z0-9_* ]+[ \t]+[a-zA-Z0-9_]+[ \t]*\([^;]*\)[ \t]*\{/ && s !~ /static[ \t]+inline/)
-			err("§4.6 header-no-code", "header must not define functions")
-		if (s !~ /^[ \t]*(extern|typedef|enum|struct|union|#)/ && s ~ /^[a-zA-Z0-9_* ]+[ \t]+[a-zA-Z0-9_]+[ \t]*=/ && s !~ /static[ \t]+inline/)
-			err("§4.6 header-no-var-def", "header must not define variables")
-	}
-
-	if (s !~ /(^|[^a-zA-Z0-9_])for[ \t]*\(/ && s !~ /^[ \t]*#/) {
-		tmp = s
-		sc = gsub(/;/, ";", tmp)
-		if (sc > 1)
-			err("§5.5 statement-per-line", "multiple statements on single line")
-	}
-
-	if (s !~ /==/ && s ~ /[a-zA-Z0-9_.]+[ \t]*=[ \t]*[a-zA-Z0-9_.]+[ \t]*=/)
-		err("§5.5 chained-assignment", "chained assignment forbidden")
-
-	if (prev_line_control && raw ~ /^[ \t]*\{/)
-		err("§6.1 brace-placement", "place { on same line as control keyword")
-	prev_line_control = 0
-	if (s ~ /(^|[^a-zA-Z0-9_])(if|for|while|switch)[ \t]*\(.*\)[ \t]*$/ || s ~ /(^|[^a-zA-Z0-9_])(else|do)[ \t]*$/)
-		prev_line_control = 1
-
-	if (s ~ /\)\{/ || s ~ /(^|[^a-zA-Z0-9_])(else|do)\{/)
-		err("§6.1 brace-spacing", "missing space before {")
-
-	if (s ~ /\}[ \t]*[a-zA-Z0-9_]/ && s !~ /\}[ \t]*(else|while)/)
-		err("§6.2 brace-close-own-line", "} must be on its own line")
-	if (s ~ /\}[ \t]*else[ \t]*$/)
-		err("§6.2 brace-placement", "} else { must be on same line")
-
-	if (s ~ /^[a-zA-Z0-9_]+[ \t]*\([^;]*\)[ \t]*\{/)
-		err("§7.1 func-def-brace", "function definition opening { must be on its own line at column 0")
-
-	if (s ~ /^(static[ \t]+)?(const[ \t]+)?[a-zA-Z0-9_*]+[ \t]+[a-zA-Z0-9_]+[ \t]*\([^;]*\)[ \t]*\{?$/ && s !~ /^[a-zA-Z0-9_]+[ \t]*\(/)
-		err("§7.1 func-def-return-type", "return type and modifiers must be on their own line")
-
-	if (s ~ /^[a-zA-Z0-9_]+[ \t]*\([ \t]*\)$/)
-		err("§7.3 func-proto-void", "function taking no parameters must be declared with (void)")
-
-	tmp_f = s
-	while (match(tmp_f, /(^|[^a-zA-Z0-9_#])([a-zA-Z0-9_]+)[ \t]+\(/)) {
-		tok = substr(tmp_f, RSTART, RLENGTH)
-		sub(/[ \t]+\($/, "", tok)
-		sub(/^[^a-zA-Z0-9_#]+/, "", tok)
-		if (tok !~ /^(if|for|while|switch|return|sizeof|case|defined|void|int|char|short|long|unsigned|float|double|size_t|ssize_t|uint[0-9]+_t|int[0-9]+_t)$/)
-			err("§7.4 func-call-space", "space between function name and (")
-		tmp_f = substr(tmp_f, RSTART + RLENGTH)
-	}
-
-	if (is_c && s ~ /^[a-zA-Z0-9_]+[ \t]*\(/) {
-		fname = s
-		sub(/[ \t]*\(.*$/, "", fname)
-		if (fname == "main")
-			seen_main = 1
-		else if (seen_main)
-			err("§3.1 layout-main-last", "function definition occurs after main() (main must be last)")
-	}
-
-	if (raw ~ /^{$/) {
-		in_func = 1
-		seen_stmt = 0
-		in_arr = 0
-	} else if (raw ~ /^}$/) {
-		in_func = 0
-	} else if (in_func) {
-		if (in_arr) {
-			if (s ~ /;[ \t]*$/)
-				in_arr = 0
-		} else {
-			is_decl = 0
-			if (s ~ /^[ \t]+((const|static|volatile)[ \t]+)*(struct[ \t]+[a-zA-Z0-9_]+|enum[ \t]+[a-zA-Z0-9_]+|union[ \t]+[a-zA-Z0-9_]+|[a-zA-Z0-9_]+_t|FILE|va_list|unsigned[ \t]+(int|char|long|short)|int|char|short|long|float|double|void|[A-Z][a-zA-Z0-9_]*)[ \t*]+(const[ \t*]+)?[a-zA-Z0-9_*]+[ \t*]*(\[[^\]]*\])?[ \t]*(=|;|,)/) {
-				is_decl = 1
-				if (s ~ /=[ \t]*\{/ && s !~ /;[ \t]*$/)
-					in_arr = 1
-				if (s ~ /=[ \t]*[a-zA-Z0-9_]+[ \t]*\(/) {
-					match(s, /=[ \t]*[a-zA-Z0-9_]+[ \t]*\(/)
-					fn = substr(s, RSTART, RLENGTH)
-					sub(/^=[ \t]*/, "", fn)
-					sub(/[ \t]*\($/, "", fn)
-					if (fn != "sizeof")
-						err("§8.3 init-func-call", "function call in variable declaration initializer forbidden")
-				}
-			}
-			if (is_decl) {
-				if (seen_stmt)
-					err("§8.1 decl-after-stmt", "variable declaration after statement in block")
-			} else {
-				seen_stmt = 1
-			}
-		}
-	}
-
-	if (s ~ /(^|[^a-zA-Z0-9_])for[ \t]*\([ \t]*(int|unsigned|size_t|ssize_t|char|long|short|float|double|uint[0-9]+_t|int[0-9]+_t|struct[ \t]+[a-zA-Z0-9_]+)[ \t]+/)
-		err("§8.1 for-decl", "variable declared in for loop header forbidden")
-
-	if (s ~ /(^|[^a-zA-Z0-9_])(int|char|void|long|unsigned|float|double|size_t|ssize_t|uint[0-9]+_t|int[0-9]+_t|struct[ \t]+[a-zA-Z0-9_]+)\*[ \t]+[a-zA-Z0-9_]/)
-		err("§8.2 ptr-star-bind", "pointer * must bind to variable name, not type")
-
-	if (has_token(s, "unsigned") && s !~ /(^|[^a-zA-Z0-9_])unsigned[ \t]+(int|char|long|short)/ && s !~ /^[ \t]*#/)
-		err("§8.6 bare-unsigned", "bare unsigned forbidden (use unsigned int)")
-
-	if (s ~ /\(void[ \t]*\*\)[ \t]*0/)
-		err("§8.7 null-cast-zero", "(void *)0 forbidden (use NULL)")
-
-	if (s ~ /(^|[^a-zA-Z0-9_])(if|for|while|switch)\(/)
-		err("§9.1 keyword-space", "missing space after control keyword")
-	if (s ~ /(^|[^a-zA-Z0-9_])(if|for|while|switch)[ \t]{2,}\(/)
-		err("§9.1 keyword-space", "multiple spaces after control keyword")
-	if (s ~ /(^|[^a-zA-Z0-9_])return\(/)
-		err("§9.1 keyword-space", "missing space after return")
-	if (s ~ /(^|[^a-zA-Z0-9_])case[^\t :]/)
-		err("§9.1 keyword-space", "missing space after case")
-
-	if (s ~ /(^|[^a-zA-Z0-9_])for[ \t]*\([^)]*;[^ \t);]/)
-		err("§9.2 for-semicolon-space", "semicolon inside for header must be followed by space")
-
-	if (s ~ /\([ \t]+[^ \t\)]/ || s ~ /\([ \t]+\)/)
-		err("§9.2 paren-space", "space after (")
-	if (s ~ /[^ \t\(][ \t]+\)/)
-		err("§9.2 paren-space", "space before )")
-	if (s ~ /\[[ \t]+[^ \t\]]/ || s ~ /\[[ \t]+\]/)
-		err("§9.2 paren-space", "space after [")
-	if (s ~ /[^ \t\[][ \t]+\]/)
-		err("§9.2 paren-space", "space before ]")
-
-	if (s !~ /^\t*\{[0-9, \t]+\},?$/ && s ~ /,[^ \t\n)\042\047}]/)
-		err("§9.2 comma-space", "comma must be followed by space")
-
-	if (s ~ /(^|[^a-zA-Z0-9_])sizeof[ \t]+/)
-		err("§9.3 sizeof-space", "sizeof with space forbidden (use sizeof(...))")
-	if (s ~ /(^|[^a-zA-Z0-9_])sizeof[^( \t]/)
-		err("§9.3 sizeof-space", "sizeof operand must be enclosed in parentheses")
-
-	if (s ~ /\((int|char|void|long|short|unsigned|float|double|size_t|ssize_t|uint[0-9]+_t|int[0-9]+_t|uintptr_t|intptr_t|struct[ \t]+[a-zA-Z0-9_]+)[ \t*]*\)[ \t]+[a-zA-Z0-9_*&]/)
-		err("§9.3 cast-space", "space between type cast and operand forbidden")
-
-	if (s ~ /([a-zA-Z0-9_\)\]][ \t]+\.|[a-zA-Z0-9_\)\]][ \t]+->|->[ \t]+[a-zA-Z0-9_])/)
-		err("§9.4 op-space", "space around . or -> forbidden")
-	if (s ~ /\.[ \t]+[a-zA-Z0-9_]/ && s !~ /^[ \t]*\./ && s !~ /\.\.\./)
-		err("§9.4 op-space", "space after . forbidden")
-
-	if (s ~ /(!|~)[ \t]+[a-zA-Z0-9_(*&]/)
-		err("§9.4 unary-op-space", "space after unary operator forbidden")
-	if (s ~ /(\+\+|--)[ \t]+[a-zA-Z0-9_]/ || s ~ /[a-zA-Z0-9_][ \t]+(\+\+|--)/)
-		err("§9.4 inc-dec-space", "space between ++/-- and operand forbidden")
-
-	if (s ~ /(^|[^a-zA-Z0-9_])switch[ \t]*\(/) {
-		switch_sp++
-		switch_tabs[switch_sp] = ltabs(raw)
-		switch_depth[switch_sp] = brace_depth + (s ~ /\{/ ? 1 : 0)
-	}
-	tmp_b = s
-	brace_depth += gsub(/\{/, "{", tmp_b)
-	tmp_b = s
-	brace_depth -= gsub(/\}/, "}", tmp_b)
-	while (switch_sp > 0 && brace_depth < switch_depth[switch_sp])
-		switch_sp--
-	if (s ~ /^[ \t]*(case[ \t]+|default[ \t]*:)/) {
-		ctab = ltabs(raw)
-		if (switch_sp > 0 && ctab != switch_tabs[switch_sp])
-			err("§10.1 switch-case-indent", sprintf("case/default label must sit in same column as switch (expected %d tabs, got %d)", switch_tabs[switch_sp], ctab))
-	}
-
-	if (s ~ /(^|[^a-zA-Z0-9_])typedef[ \t]+.*[ \t]+[a-zA-Z0-9_]+_t[ \t]*;/)
-		err("§11.1 type-t-suffix", "user-defined type with _t suffix forbidden")
-	if (s ~ /(^|[^a-zA-Z0-9_])typedef[ \t]+(int|char|long|short|float|double|void|unsigned|size_t)[ \t]+.*;/)
-		err("§11.2 typedef-builtin", "typedef of builtin type forbidden")
-	if (s ~ /(^|[^a-zA-Z0-9_])typedef[ \t]+struct([ \t]+[a-zA-Z0-9_]+)?[ \t]*\{/)
-		err("§11.3 typedef-struct", "typedef of non-opaque struct forbidden")
-	if (s ~ /(^|[^a-zA-Z0-9_])typedef[ \t]+.*\*+[ \t]*[a-zA-Z0-9_]+[ \t]*;/)
-		err("§11.4 typedef-pointer", "typedef of pointer forbidden")
-
-	if (s ~ /^#define[ \t]+[a-zA-Z0-9_]+/) {
-		mname = s
-		sub(/^#define[ \t]+/, "", mname)
-		sub(/[^a-zA-Z0-9_].*$/, "", mname)
-		if (mname != "_GNU_SOURCE" && mname ~ /[a-z]/)
-			err("§12.1 const-caps", "macro name must be in CAPITALS")
-	}
-
-	if (s ~ /^#define/) {
-		if (has_token(s, "return") || has_token(s, "goto") || has_token(s, "break"))
-			err("§12.5 macro-control-flow", "macro must not affect control flow (return/goto/break)")
-		if (s ~ /\\$/)
-			in_macro = 1
-	} else if (in_macro) {
-		if (raw ~ /\t/)
-			err("§12.4 macro-tab-indent", "tabs forbidden in multi-line macro continuation (use 4 spaces)")
-		if (has_token(s, "return") || has_token(s, "goto") || has_token(s, "break"))
-			err("§12.5 macro-control-flow", "macro must not affect control flow (return/goto/break)")
-		if (s !~ /\\$/)
-			in_macro = 0
-	}
-
-	if (s !~ /^#include/) {
-		tmp_u = s
-		while (match(tmp_u, /(^|[^a-zA-Z0-9_])_[a-zA-Z0-9_]+/)) {
-			u_tok = substr(tmp_u, RSTART, RLENGTH)
-			sub(/^[^a-zA-Z0-9_]+/, "", u_tok)
-			if (u_tok !~ /^(_GNU_SOURCE|_exit|_Exit|_Bool|__FILE__|__LINE__|__VA_ARGS__|__func__|__DATE__|__TIME__|__STDC__|__STDC_VERSION__|__attribute__|__typeof__|__asm__|__fallthrough__|__maybe_unused|__dead|__BEGIN_DECLS|__END_DECLS|__builtin_.*)$/) {
-				err("§13.1 ident-leading-underscore", "identifier with leading underscore forbidden: " u_tok)
-				break
-			}
-			tmp_u = substr(tmp_u, RSTART + RLENGTH)
-		}
-	}
-
-	if (s !~ /^[ \t]*(case\b|default\b)/ && s ~ /^[ \t]*[a-zA-Z_][a-zA-Z0-9_]*[0-9]+[ \t]*:/)
-		err("§13.7 goto-label-numbered", "numbered goto label forbidden (name cleanup step performed)")
-	if (s !~ /^[ \t]*(case\b|default\b)/ && s ~ /^[ \t]*[a-zA-Z0-9_]*[A-Z][a-zA-Z0-9_]*[ \t]*:/)
-		err("§13.1 label-camelcase", "goto label must be lowercase snake_case")
-
-	if (has_token(s, "foo") || has_token(s, "tmp1"))
-		err("§13.2 ident-prohibited", "calling a function or variable 'foo' or 'tmp1' is forbidden")
-
-	if (s ~ /^[a-zA-Z0-9_]*[A-Z][a-zA-Z0-9_]*[ \t]*\(/)
-		err("§13.1 func-var-camelcase", "function name must be lowercase snake_case")
-
-	if (s ~ /\([ \t]*([a-zA-Z0-9_]+[ \t*]+)+[*][ \t]*\)[ \t]*(malloc|calloc|realloc|reallocarray)[ \t]*\(/)
-		err("§15.1 malloc-cast", "casting return value of allocation routine forbidden")
-	if (s ~ /(malloc|calloc|realloc|reallocarray)[ \t]*\([^;]*(^|[^a-zA-Z0-9_])sizeof\([ \t]*(int|char|long|short|void|float|double|size_t|ssize_t|uint[0-9]+_t|int[0-9]+_t|struct[ \t]+[a-zA-Z0-9_]+)[ \t]*\)/)
-		err("§15.1 malloc-sizeof-type", "allocate with sizeof(*ptr), not sizeof(type)")
-
-	if (s ~ /(!=|==)[ \t]*NULL([^a-zA-Z0-9_]|$)/ || s ~ /(^|[^a-zA-Z0-9_])NULL[ \t]*(!=|==)/)
-		err("§16.2 condition-null", "explicit comparison with NULL forbidden (use !ptr or ptr)")
-	if (s ~ /(^|[^a-zA-Z0-9_])(if|while)[ \t]*\(.*(!=|==)[ \t]*0([^0-9xX]|$)/)
-		err("§16.2 condition-zero", "explicit comparison with 0 in condition forbidden (use !x or x)")
-	if (s ~ /(!=|==)[ \t]*-1([^0-9]|$)/ || s ~ /-[ \t]*1[ \t]*(!=|==)/)
-		err("§16.3 condition-neg-one", "comparison with -1 forbidden (test < 0 or >= 0)")
-
-	if (s ~ /(^|[^a-zA-Z0-9_])printf[ \t]*\([ \t]*"[uU]sage:/)
-		err("§17.6 usage-stderr", "usage message must be written to stderr with fprintf")
-
-	prev_blank = 0
-}
-END {
-	if (errs > 0) {
-		printf "\n%d violation(s) found across %d file(s)\n", errs, files_count > "/dev/stderr"
-		exit 1
-	} else {
-		printf "cstyle: all clean (%d file(s) checked)\n", files_count
-	}
-}
-' "${files[@]}"
+exit "$status"
